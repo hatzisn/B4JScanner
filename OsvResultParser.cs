@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Web.Script.Serialization;
 
 namespace B4JScanner
@@ -38,6 +39,8 @@ namespace B4JScanner
                             pr.Ecosystem   = Get(pkgInfo, "ecosystem") as string;
                         }
 
+                        var maxScores = ReadGroupScores(pkg);
+
                         foreach (var vItem in Seq(pkg, "vulnerabilities"))
                         {
                             var v = vItem as Dictionary<string, object>;
@@ -51,8 +54,10 @@ namespace B4JScanner
                                 if (alias is string) ov.Aliases.Add((string)alias);
 
                             var dbSpec = Get(v, "database_specific") as Dictionary<string, object>;
-                            if (dbSpec != null)
-                                ov.Severity = Get(dbSpec, "severity") as string;
+                            string sev = dbSpec != null ? Get(dbSpec, "severity") as string : null;
+                            if (string.IsNullOrEmpty(sev) && ov.Id != null && maxScores.ContainsKey(ov.Id))
+                                sev = SeverityFromScore(maxScores[ov.Id]);
+                            ov.Severity = NormalizeSeverity(sev);
 
                             ov.FixedVersion = ExtractFixedVersion(v);
 
@@ -73,6 +78,41 @@ namespace B4JScanner
         {
             object v;
             return d != null && d.TryGetValue(key, out v) ? v : null;
+        }
+
+        // osv-scanner groups related IDs and reports the max CVSS base score per group
+        static Dictionary<string, double> ReadGroupScores(Dictionary<string, object> pkg)
+        {
+            var scores = new Dictionary<string, double>();
+            foreach (var gItem in Seq(pkg, "groups"))
+            {
+                var g = gItem as Dictionary<string, object>;
+                if (g == null) continue;
+                double score;
+                if (!double.TryParse(Get(g, "max_severity") as string, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out score))
+                    continue;
+                foreach (object id in Seq(g, "ids"))
+                    if (id is string) scores[(string)id] = score;
+            }
+            return scores;
+        }
+
+        // CVSS qualitative rating scale
+        static string SeverityFromScore(double score)
+        {
+            if (score >= 9.0) return "CRITICAL";
+            if (score >= 7.0) return "HIGH";
+            if (score >= 4.0) return "MEDIUM";
+            if (score >  0.0) return "LOW";
+            return null;
+        }
+
+        static string NormalizeSeverity(string sev)
+        {
+            if (string.IsNullOrEmpty(sev)) return null;
+            sev = sev.Trim().ToUpperInvariant();
+            return sev == "MODERATE" ? "MEDIUM" : sev;
         }
 
         static string ExtractFixedVersion(Dictionary<string, object> vuln)

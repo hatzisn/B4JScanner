@@ -265,17 +265,17 @@ namespace B4JScanner
             _lastHtmlPath         = null;
             _lastProject          = null;
             statusLabel.Text      = "Scanning...";
-            Application.DoEvents();
 
             SaveConfig();
 
             string sbomPath = null;
             string htmlPath = null;
+            var progress = new Progress<string>(msg => Log(msg));
 
             try
             {
                 Log("Parsing project: " + projectPath);
-                var project = B4JProjectParser.Parse(projectPath, libsPath, addLibsPath);
+                var project = await Task.Run(() => B4JProjectParser.Parse(projectPath, libsPath, addLibsPath));
                 Log("  Name: "      + project.Name
                   + "  Version: "   + (project.Version ?? "?")
                   + "  Libraries: " + project.Libraries.Count
@@ -283,62 +283,15 @@ namespace B4JScanner
 
                 sbomPath = Path.Combine(project.ProjectFolder, project.Name + ".cdx.json");
 
-                Log("");
-                Log("Resolving " + project.Libraries.Count + " libraries...");
+                var resolved = await Task.Run(() => ResolveLibraries(project, libsPath, addLibsPath, progress));
 
-                var resolved = new List<ResolvedLibrary>();
                 int found = 0, notFound = 0;
-
-                foreach (var lib in project.Libraries)
-                {
-                    var r = LibraryResolver.Resolve(lib, libsPath, addLibsPath);
-                    r.Info = JarAnalyzer.Analyze(r);
-                    LibraryResolver.ResolveDependencyJars(r.Info, libsPath, addLibsPath);
-                    resolved.Add(r);
-
-                    if (r.Found)
-                    {
-                        found++;
-                        string depNote = r.Info.Dependencies.Count > 0
-                            ? "  (" + r.Info.Dependencies.Count + " deps)"
-                            : "";
-                        Log("  [OK] " + lib.PadRight(30) + " v" + r.Info.Version + depNote);
-                    }
-                    else
-                    {
-                        notFound++;
-                        Log("  [??] " + lib + "  (not found)");
-                    }
-                }
-
-                if (project.AdditionalJars.Count > 0)
-                {
-                    Log("");
-                    Log("Resolving " + project.AdditionalJars.Count + " #AdditionalJar entries...");
-                    foreach (var jar in project.AdditionalJars)
-                    {
-                        var r = LibraryResolver.Resolve(jar, libsPath, addLibsPath);
-                        r.IsAdditionalJar = true;
-                        r.Info = JarAnalyzer.Analyze(r);
-                        LibraryResolver.ResolveDependencyJars(r.Info, libsPath, addLibsPath);
-                        resolved.Add(r);
-
-                        if (r.Found)
-                        {
-                            found++;
-                            Log("  [AJ] " + jar.PadRight(30) + " v" + r.Info.Version);
-                        }
-                        else
-                        {
-                            notFound++;
-                            Log("  [??] " + jar + "  (additional JAR not found)");
-                        }
-                    }
-                }
+                foreach (var r in resolved)
+                    if (r.Found) found++; else notFound++;
 
                 Log("");
                 Log("Scanning Objects\\src...");
-                var javaFiles = JavaSourceScanner.Scan(project.ProjectFolder);
+                var javaFiles = await Task.Run(() => JavaSourceScanner.Scan(project.ProjectFolder));
                 var prefixes  = JavaSourceScanner.GetUniquePackagePrefixes(javaFiles);
                 Log("  " + javaFiles.Count + " .java files, " + prefixes.Count + " unique import prefixes");
 
@@ -369,7 +322,6 @@ namespace B4JScanner
                 // OSV vulnerability scan
                 Log("");
                 Log("--- OSV vulnerability scan ---");
-                Application.DoEvents();
 
                 var osvResult = await Task.Run(() => RunOsvScanner(sbomPath));
 
@@ -473,8 +425,11 @@ namespace B4JScanner
 
                 using (var proc = Process.Start(psi))
                 {
+                    // Drain both pipes concurrently; reading them in sequence deadlocks once
+                    // the child fills the stderr buffer while we're still waiting on stdout.
+                    var stderrTask = proc.StandardError.ReadToEndAsync();
                     string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
+                    string stderr = stderrTask.Result;
                     proc.WaitForExit();
 
                     string trimmed = stdout == null ? "" : stdout.Trim();
@@ -539,87 +494,145 @@ namespace B4JScanner
             btnScan.Enabled    = false;
             btnLibScan.Enabled = false;
             statusLabel.Text   = "Scanning library folders...";
-            Application.DoEvents();
 
             string appDir  = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
             string sbomPath = Path.Combine(appDir, "library-scan.cdx.json");
             string htmlPath = Path.Combine(appDir, "library-scan.html");
 
-            var progress = new Progress<string>(msg => Log(msg));
-            var jars = await Task.Run(() => ScanLibraryFolders(libsPath, addLibsPath, progress));
-
-            int identified = 0;
-            foreach (var j in jars)
-                if (j.Info != null && j.Info.Maven != null && j.Info.Maven.GroupId != null) identified++;
-            Log("");
-            Log(jars.Count + " JARs scanned, " + identified + " identified.");
-
-            Log("");
-            Log("Writing SBOM...");
             try
             {
-                SbomWriter.WriteLibraryScan(jars, sbomPath);
-                Log("  " + sbomPath);
+                var progress = new Progress<string>(msg => Log(msg));
+                var jars = await Task.Run(() => ScanLibraryFolders(libsPath, addLibsPath, progress));
+
+                int identified = 0;
+                foreach (var j in jars)
+                    if (j.Info != null && j.Info.Maven != null && j.Info.Maven.GroupId != null) identified++;
+                Log("");
+                Log(jars.Count + " JARs scanned, " + identified + " identified.");
+
+                Log("");
+                Log("Writing SBOM...");
+                try
+                {
+                    SbomWriter.WriteLibraryScan(jars, sbomPath);
+                    Log("  " + sbomPath);
+                }
+                catch (Exception ex)
+                {
+                    Log("ERROR writing SBOM: " + ex.Message);
+                    statusLabel.Text = "Library scan failed.";
+                    return;
+                }
+
+                Log("");
+                Log("--- OSV vulnerability scan ---");
+                statusLabel.Text = "Running OSV scan...";
+
+                var osvResult = await Task.Run(() => RunOsvScanner(sbomPath));
+
+                if (!string.IsNullOrEmpty(osvResult.ErrorText))
+                    Log(osvResult.ErrorText);
+
+                if (osvResult.Packages.Count > 0)
+                {
+                    int total = 0;
+                    foreach (var p in osvResult.Packages) total += p.Vulns.Count;
+                    Log(total + " vulnerabilities found across " + osvResult.Packages.Count + " package(s):");
+                    foreach (var p in osvResult.Packages)
+                    {
+                        Log("  " + p.PackageName + " " + (p.Version ?? "") + "  (" + p.Vulns.Count + " vulns)");
+                        foreach (var v in p.Vulns)
+                            Log("    " + (v.Id ?? "?").PadRight(20)
+                                + " [" + (v.Severity ?? "?") + "]"
+                                + (v.FixedVersion != null ? "  fix: " + v.FixedVersion : ""));
+                    }
+                }
+                else if (string.IsNullOrEmpty(osvResult.ErrorText))
+                {
+                    Log("No vulnerabilities found.");
+                }
+                Log("--- OSV scan complete ---");
+
+                Log("");
+                Log("Writing HTML report...");
+                try
+                {
+                    HtmlWriter.WriteLibraryScan(jars, osvResult.Packages, htmlPath);
+                    Log("  " + htmlPath);
+                }
+                catch (Exception ex)
+                {
+                    Log("ERROR writing report: " + ex.Message);
+                }
+
+                int vulnCount = 0;
+                foreach (var p in osvResult.Packages) vulnCount += p.Vulns.Count;
+                statusLabel.Text = "Library scan complete. "
+                    + jars.Count + " JARs, " + vulnCount + " vulnerabilities.";
+
+                try { Process.Start(htmlPath); } catch { }
             }
             catch (Exception ex)
             {
-                Log("ERROR writing SBOM: " + ex.Message);
+                Log("");
+                Log("ERROR: " + ex.Message);
+                statusLabel.Text = "Library scan failed.";
+            }
+            finally
+            {
                 btnScan.Enabled    = true;
                 btnLibScan.Enabled = true;
-                statusLabel.Text   = "Library scan failed.";
-                return;
             }
+        }
 
-            Log("");
-            Log("--- OSV vulnerability scan ---");
-            statusLabel.Text = "Running OSV scan...";
-            Application.DoEvents();
+        static List<ResolvedLibrary> ResolveLibraries(B4JProject project, string libsPath, string addLibsPath,
+            IProgress<string> progress)
+        {
+            var resolved = new List<ResolvedLibrary>();
 
-            var osvResult = await Task.Run(() => RunOsvScanner(sbomPath));
+            progress.Report("");
+            progress.Report("Resolving " + project.Libraries.Count + " libraries...");
 
-            if (!string.IsNullOrEmpty(osvResult.ErrorText))
-                Log(osvResult.ErrorText);
-
-            if (osvResult.Packages.Count > 0)
+            foreach (var lib in project.Libraries)
             {
-                int total = 0;
-                foreach (var p in osvResult.Packages) total += p.Vulns.Count;
-                Log(total + " vulnerabilities found across " + osvResult.Packages.Count + " package(s):");
-                foreach (var p in osvResult.Packages)
+                var r = LibraryResolver.Resolve(lib, libsPath, addLibsPath);
+                r.Info = JarAnalyzer.Analyze(r);
+                LibraryResolver.ResolveDependencyJars(r.Info, libsPath, addLibsPath);
+                resolved.Add(r);
+
+                if (r.Found)
                 {
-                    Log("  " + p.PackageName + " " + (p.Version ?? "") + "  (" + p.Vulns.Count + " vulns)");
-                    foreach (var v in p.Vulns)
-                        Log("    " + (v.Id ?? "?").PadRight(20)
-                            + " [" + (v.Severity ?? "?") + "]"
-                            + (v.FixedVersion != null ? "  fix: " + v.FixedVersion : ""));
+                    string depNote = r.Info.Dependencies.Count > 0
+                        ? "  (" + r.Info.Dependencies.Count + " deps)"
+                        : "";
+                    progress.Report("  [OK] " + lib.PadRight(30) + " v" + r.Info.Version + depNote);
+                }
+                else
+                {
+                    progress.Report("  [??] " + lib + "  (not found)");
                 }
             }
-            else if (string.IsNullOrEmpty(osvResult.ErrorText))
-            {
-                Log("No vulnerabilities found.");
-            }
-            Log("--- OSV scan complete ---");
 
-            Log("");
-            Log("Writing HTML report...");
-            try
+            if (project.AdditionalJars.Count > 0)
             {
-                HtmlWriter.WriteLibraryScan(jars, osvResult.Packages, htmlPath);
-                Log("  " + htmlPath);
-            }
-            catch (Exception ex)
-            {
-                Log("ERROR writing report: " + ex.Message);
+                progress.Report("");
+                progress.Report("Resolving " + project.AdditionalJars.Count + " #AdditionalJar entries...");
+                foreach (var jar in project.AdditionalJars)
+                {
+                    var r = LibraryResolver.Resolve(jar, libsPath, addLibsPath);
+                    r.IsAdditionalJar = true;
+                    r.Info = JarAnalyzer.Analyze(r);
+                    LibraryResolver.ResolveDependencyJars(r.Info, libsPath, addLibsPath);
+                    resolved.Add(r);
+
+                    if (r.Found)
+                        progress.Report("  [AJ] " + jar.PadRight(30) + " v" + r.Info.Version);
+                    else
+                        progress.Report("  [??] " + jar + "  (additional JAR not found)");
+                }
             }
 
-            int vulnCount = 0;
-            foreach (var p in osvResult.Packages) vulnCount += p.Vulns.Count;
-            statusLabel.Text = "Library scan complete. "
-                + jars.Count + " JARs, " + vulnCount + " vulnerabilities.";
-            btnScan.Enabled    = true;
-            btnLibScan.Enabled = true;
-
-            try { System.Diagnostics.Process.Start(htmlPath); } catch { }
+            return resolved;
         }
 
         static List<ResolvedLibrary> ScanLibraryFolders(string libsPath, string addLibsPath,
